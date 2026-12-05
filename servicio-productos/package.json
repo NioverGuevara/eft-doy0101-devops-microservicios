@@ -1,0 +1,14 @@
+{
+  "name": "microservicio-productos-devops",
+  "version": "1.0.0",
+  "description": "Microservicio REST de productos (Node.js + Express)",
+  "main": "src/app.js",
+  "scripts": {
+    "start": "node src/app.js",
+    "test": "node --test tests/app.test.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "express": "^5.2.1"
+  }
+}

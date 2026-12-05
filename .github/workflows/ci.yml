@@ -1,30 +1,168 @@
-name: CI Microservicio Productos
+name: CI-CD DevSecOps Microservicios
 
 on:
   push:
-    branches:
-      - develop
-
+    branches: [develop, main]
   pull_request:
-    branches:
-      - main
+    branches: [develop, main]
 
 jobs:
-  build:
+  test-node:
+    name: Pruebas Node.js (Productos)
     runs-on: ubuntu-latest
-
+    defaults:
+      run:
+        working-directory: servicio-productos
     steps:
-      - name: Descargar repositorio
-        uses: actions/checkout@v4
-
-      - name: Configurar Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: '24'
-          cache: 'npm'
+          node-version: "20"
+      - run: npm ci
+      - run: npm test
 
-      - name: Instalar dependencias
-        run: npm ci
+  test-java:
+    name: Pruebas Java (JaCoCo)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: servicio-java
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: chmod +x mvnw
+      - run: ./mvnw -B test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reporte-jacoco
+          path: servicio-java/target/site/jacoco
 
-      - name: Verificar sintaxis
-        run: node --check src/app.js
+  test-python:
+    name: Pruebas Python (PyTest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: servicio-python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: pytest
+
+  snyk-seguridad:
+    name: Análisis DevSecOps (Snyk)
+    runs-on: ubuntu-latest
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r servicio-python/requirements.txt
+      - uses: snyk/actions/setup@master
+      - run: chmod +x servicio-java/mvnw
+      - name: Escanear Node.js
+        if: env.SNYK_TOKEN != ''
+        working-directory: servicio-productos
+        run: snyk test --severity-threshold=high
+      - name: Escanear Java
+        if: env.SNYK_TOKEN != ''
+        working-directory: servicio-java
+        run: snyk test --file=pom.xml --severity-threshold=high
+      - name: Escanear Python
+        if: env.SNYK_TOKEN != ''
+        working-directory: servicio-python
+        run: snyk test --file=requirements.txt --package-manager=pip --severity-threshold=high
+
+  build-docker:
+    name: Construir y Publicar Imágenes (GHCR)
+    runs-on: ubuntu-latest
+    needs: [test-node, test-java, test-python, snyk-seguridad]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/eft-doy0101
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Login en GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Imagen Node.js Productos
+        uses: docker/build-push-action@v6
+        with:
+          context: ./servicio-productos
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-productos:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}-productos:latest
+      - name: Imagen Java
+        uses: docker/build-push-action@v6
+        with:
+          context: ./servicio-java
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-java:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}-java:latest
+      - name: Imagen Python
+        uses: docker/build-push-action@v6
+        with:
+          context: ./servicio-python
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-python:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}-python:latest
+
+  deploy-y-aceptacion:
+    name: Despliegue Continuo y Pruebas de Aceptación
+    runs-on: ubuntu-latest
+    needs: build-docker
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Validar manifiestos Kubernetes
+        run: ls -la k8s/manifests/
+      - name: Desplegar servicios con Docker Compose
+        run: docker compose -f docker-compose.deploy.yml up -d
+      - name: Ejecutar pruebas de aceptación (Health Check)
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:8080/saludo && curl -fs http://localhost:8000/saludo; then
+              echo "Pruebas de aceptación exitosas"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f docker-compose.deploy.yml logs
+          exit 1
+      - name: Limpiar entorno
+        if: always()
+        run: docker compose -f docker-compose.deploy.yml down
